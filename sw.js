@@ -1,11 +1,11 @@
-const CACHE_NAME = 'gauntlet-cache-v1.8';
+const CACHE_NAME = 'gauntlet-cache-v1.9';
 const ASSETS = [
   './',
   './index.html',
   './style.css',
-  './style.css?v=1.8',
+  './style.css?v=1.9',
   './app.js',
-  './app.js?v=1.8',
+  './app.js?v=1.9',
   './manifest.json',
   './icon.svg'
 ];

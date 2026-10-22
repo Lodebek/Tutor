@@ -4,6 +4,7 @@ const assert = require('node:assert/strict');
 const {
   APP_VERSION,
   CONFIRM_TIMEOUT_MS,
+  WAKE_LOCK_IDLE_TIMEOUT_MS,
   WORD_TO_NUM,
   createInitialStats,
   syncCommutativeStats,
@@ -210,8 +211,9 @@ describe('6. Proximity Coaching & Mental Math Tricks', () => {
     assert.equal(res.tierClass, 'far-tier');
   });
 
-  it('returns mental math decomposition tricks and single-source APP_VERSION', () => {
-    assert.equal(APP_VERSION, 'v1.8');
+  it('returns mental math decomposition tricks, single-source APP_VERSION, and 3-minute voice screen wake lock timeout', () => {
+    assert.equal(APP_VERSION, 'v1.9');
+    assert.equal(WAKE_LOCK_IDLE_TIMEOUT_MS, 180000);
     const trick = getMentalMathTrick(7, 8);
     assert.ok(trick.text.length > 0);
     assert.ok(trick.speech.length > 0);

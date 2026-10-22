@@ -1,20 +1,18 @@
 /**
- * Multiplication Gauntlet v1.8 — Research-Backed Learning & Speed Engine
- * Fixes & Upgrades in v1.8:
- * 1. Continuous User-Gesture Microphone Architecture:
- *    - Tapping START GAUNTLET always enables autoMic and starts SpeechRecognition directly inside the user gesture.
- *    - Never calls recognition.abort() during QUESTION -> CONFIRM_VOICE -> PRAISE -> Next Card or during TTS.
- *    - Voice Confirmation ("Final answer: 20?") unlocks immediately (0ms) with a Web Audio chime instead of
- *      blocking on Android speechSynthesis, so saying "Yes" or repeating "20" works immediately.
- *    - Tapping the mic button when paused always wakes the mic instead of flipping autoMic to false.
- * 2. Mobile Viewport & Keypad Fit:
- *    - Constrained .card-stage max-height (46vh) and added safe-area bottom clearance so the 4th keypad row
- *      (CLR / ⌫, 0, CHECK ✓) is always 100% visible above Android gesture bars on both card front and back.
- * 3. Cache-Busting Service Worker & Assets (v1.8) so installed Android PWAs update immediately.
+ * Multiplication Gauntlet v1.9 — Research-Backed Learning & Speed Engine
+ * Fixes & Upgrades in v1.9:
+ * 1. Activity-Bounded Screen Wake Lock (3-Minute Voice/Touch Keep-Awake):
+ *    - Acquires navigator.wakeLock.request('screen') during active gameplay and refreshes a 3-minute
+ *      (180,000 ms) timer whenever the player speaks (recognition.onresult), advances a card, or touches
+ *      the screen, preventing mobile screens from dimming/locking during hands-free voice runs while
+ *      automatically releasing after 3 minutes of inactivity so battery is never drained indefinitely.
+ * 2. Continuous User-Gesture Microphone Architecture & Immediate 0ms Voice Confirmation.
+ * 3. Mobile Viewport & Keypad Fit + Cache-Busting Service Worker (v1.9).
  */
 
-const APP_VERSION = 'v1.8';
+const APP_VERSION = 'v1.9';
 const CONFIRM_TIMEOUT_MS = 10000;
+const WAKE_LOCK_IDLE_TIMEOUT_MS = 180000; // 3 minutes of voice/touch inactivity before allowing screen to dim
 const STORAGE_KEY_STATS = 'gauntlet_144_stats_v1';
 const STORAGE_KEY_SETTINGS = 'gauntlet_settings_v3';
 
@@ -769,6 +767,7 @@ if (typeof document !== 'undefined') {
     pendingWrongNumberTimerId: null,
     ttsSafetyTimerId: null,
     micRetryTimerId: null,
+    wakeLockTimeoutId: null,
     ttsSeq: 0,
     speechResultFloorIdx: 0,
     latestResultsLength: 0,
@@ -785,6 +784,66 @@ if (typeof document !== 'undefined') {
   let isSpeakingTTS = false;
   let micPermissionDenied = false;
   let audioCtx = null;
+  let wakeLockSentinel = null;
+
+  function isRoundActivePhase() {
+    return (
+      state.phase === 'QUESTION' ||
+      state.phase === 'CONFIRM_VOICE' ||
+      state.phase === 'REVEAL' ||
+      state.phase === 'PRAISE'
+    );
+  }
+
+  /**
+   * Acquires or extends the Screen Wake Lock for 3 minutes (WAKE_LOCK_IDLE_TIMEOUT_MS)
+   * whenever the player speaks into the microphone, advances a card, or touches the screen.
+   * Automatically releases after 3 minutes of inactivity so the screen never stays on indefinitely.
+   */
+  async function refreshScreenWakeLock() {
+    clearTimeout(state.wakeLockTimeoutId);
+    const timeoutMs = window.__WAKE_LOCK_IDLE_TIMEOUT_MS || WAKE_LOCK_IDLE_TIMEOUT_MS;
+    state.wakeLockTimeoutId = setTimeout(() => {
+      releaseScreenWakeLock();
+    }, timeoutMs);
+
+    if (!('wakeLock' in navigator) || !navigator.wakeLock || typeof navigator.wakeLock.request !== 'function') {
+      return;
+    }
+    if (document.visibilityState === 'hidden') {
+      return;
+    }
+    if (wakeLockSentinel && !wakeLockSentinel.released) {
+      return;
+    }
+
+    try {
+      const sentinel = await navigator.wakeLock.request('screen');
+      wakeLockSentinel = sentinel;
+      if (sentinel && typeof sentinel.addEventListener === 'function') {
+        sentinel.addEventListener('release', () => {
+          if (wakeLockSentinel === sentinel) {
+            wakeLockSentinel = null;
+          }
+        });
+      }
+    } catch {
+      // Ignore if browser/OS declines wakeLock
+    }
+  }
+
+  async function releaseScreenWakeLock() {
+    clearTimeout(state.wakeLockTimeoutId);
+    state.wakeLockTimeoutId = null;
+    if (!wakeLockSentinel) return;
+    const sentinel = wakeLockSentinel;
+    wakeLockSentinel = null;
+    try {
+      await sentinel.release();
+    } catch {
+      // Ignore release errors
+    }
+  }
 
   function playSoundEffect(type) {
     try {
@@ -1147,6 +1206,9 @@ if (typeof document !== 'undefined') {
       }
 
       if (!state.currentCard || !isVoicePhaseActive() || resultsLen === 0) return;
+
+      // Every spoken utterance extends the 3-minute screen wake lock so hands-free voice play never dims the screen
+      refreshScreenWakeLock();
 
       const cardToken = state.cardResultCounter;
       let latestTranscript = '';
@@ -1697,6 +1759,7 @@ if (typeof document !== 'undefined') {
     }
 
     state.phase = 'QUESTION';
+    refreshScreenWakeLock();
     state.currentCard = state.queue.shift();
     state.typedInput = '';
     state.echoInput = '';
@@ -1996,6 +2059,9 @@ if (typeof document !== 'undefined') {
   }
 
   function handleKeypadInput(key) {
+    if (isRoundActivePhase()) {
+      refreshScreenWakeLock();
+    }
     // Allow keypad interaction during CONFIRM_VOICE phase as well:
     if (state.phase === 'CONFIRM_VOICE' && state.currentCard) {
       if (key === 'enter') {
@@ -2110,6 +2176,7 @@ if (typeof document !== 'undefined') {
   function finishRoundVictory() {
     clearAllTimers();
     stopListeningSafely();
+    releaseScreenWakeLock();
     state.phase = 'VICTORY';
 
     showScreen('VICTORY');
@@ -2279,8 +2346,18 @@ if (typeof document !== 'undefined') {
     document.getElementById('btn-back-lobby').addEventListener('click', () => {
       clearAllTimers();
       stopListeningSafely();
+      releaseScreenWakeLock();
       state.phase = 'LOBBY';
       showScreen('LOBBY');
+    });
+
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible' && isRoundActivePhase()) {
+        refreshScreenWakeLock();
+        if (settings.autoMic && isVoicePhaseActive()) {
+          startListeningSafely();
+        }
+      }
     });
 
     if (dom.btnConfirmYes) {
@@ -2534,6 +2611,7 @@ if (typeof document !== 'undefined') {
       dom.modalSettings.classList.add('hidden');
       clearAllTimers();
       stopListeningSafely();
+      releaseScreenWakeLock();
       state.phase = 'LOBBY';
       showScreen('LOBBY');
     });
@@ -2557,7 +2635,7 @@ if (typeof document !== 'undefined') {
 
   if ('serviceWorker' in navigator) {
     window.addEventListener('load', () => {
-      navigator.serviceWorker.register('sw.js?v=1.8').then((reg) => {
+      navigator.serviceWorker.register('sw.js?v=1.9').then((reg) => {
         reg.update().catch(() => {});
       }).catch(() => {});
     });
@@ -2574,6 +2652,7 @@ if (typeof module !== 'undefined' && module.exports) {
   module.exports = {
     APP_VERSION,
     CONFIRM_TIMEOUT_MS,
+    WAKE_LOCK_IDLE_TIMEOUT_MS,
     WORD_TO_NUM,
     createInitialStats,
     syncCommutativeStats,

@@ -119,11 +119,40 @@ describe('Real Chrome E2E: Continuous Microphone Lifecycle, Confirmation Loop & 
     }
   });
 
-  it('recovers from poisoned localStorage (autoMic: false), initializes v1.8, and starts continuous SpeechRecognition on START GAUNTLET', async () => {
+  it('recovers from poisoned localStorage (autoMic: false), initializes v1.9, and starts continuous SpeechRecognition on START GAUNTLET', async () => {
     await cdp.send('Page.addScriptToEvaluateOnNewDocument', {
       source: `
         // Simulate poisoned v1.6/v1.7 localStorage where autoMic was accidentally toggled to false
         localStorage.setItem('gauntlet_settings_v2', JSON.stringify({ autoMic: false, speakPraise: true }));
+
+        // Track Screen Wake Lock requests and releases
+        window.__wakeLockEvents = [];
+        window.__activeWakeSentinel = null;
+        Object.defineProperty(navigator, 'wakeLock', {
+          configurable: true,
+          value: {
+            request: async (type) => {
+              const sentinel = {
+                type,
+                released: false,
+                _listeners: [],
+                addEventListener(ev, fn) {
+                  if (ev === 'release') this._listeners.push(fn);
+                },
+                async release() {
+                  if (!this.released) {
+                    this.released = true;
+                    window.__wakeLockEvents.push('release');
+                    this._listeners.forEach(fn => fn());
+                  }
+                }
+              };
+              window.__activeWakeSentinel = sentinel;
+              window.__wakeLockEvents.push('request:' + type);
+              return sentinel;
+            }
+          }
+        });
 
         window.__recInstances = [];
         window.__recEvents = [];
@@ -213,7 +242,7 @@ describe('Real Chrome E2E: Continuous Microphone Lifecycle, Confirmation Loop & 
       returnByValue: true
     });
 
-    assert.equal(initialCheck.result.value.version, 'v1.8 ↻');
+    assert.equal(initialCheck.result.value.version, 'v1.9 ↻');
     assert.equal(initialCheck.result.value.micCheckedInSettings, true, 'Poisoned autoMic: false from v2 should be repaired to true');
     assert.equal(initialCheck.result.value.praiseCheckedInSettings, false, 'speakPraise should default to false to protect Android mic audio focus');
   });
@@ -399,5 +428,66 @@ describe('Real Chrome E2E: Continuous Microphone Lifecycle, Confirmation Loop & 
 
     assert.equal(afterEcho.result.value.flipped, false, 'Speaking the target answer on the flipped card back must advance to the next card');
     assert.equal(afterEcho.result.value.voiceBarListening, true, 'Next card must be actively listening');
+  });
+
+  it('acquires Screen Wake Lock during voice play, refreshes it when speaking, and auto-releases after idle timeout so the screen does not stay on indefinitely', async () => {
+    const initialWake = await cdp.send('Runtime.evaluate', {
+      expression: `({
+        events: [...window.__wakeLockEvents],
+        sentinelActive: Boolean(window.__activeWakeSentinel && !window.__activeWakeSentinel.released)
+      })`,
+      returnByValue: true
+    });
+
+    assert.ok(initialWake.result.value.events.includes('request:screen'), 'Screen Wake Lock must be requested when round starts');
+    assert.equal(initialWake.result.value.sentinelActive, true, 'Wake Lock sentinel must be active during voice play');
+
+    // Shorten idle timeout to 160ms in test environment, then trigger a spoken utterance to refresh the timer
+    await cdp.send('Runtime.evaluate', {
+      expression: `(() => {
+        window.__WAKE_LOCK_IDLE_TIMEOUT_MS = 160;
+        window.__recInstances[window.__recInstances.length - 1].simulateSpeech('um', false);
+      })()`
+    });
+
+    // After 80ms (half the idle timeout), speak again to verify voice activity extends the wake lock
+    await new Promise(r => setTimeout(r, 80));
+    await cdp.send('Runtime.evaluate', {
+      expression: `window.__recInstances[window.__recInstances.length - 1].simulateSpeech('thinking', false)`
+    });
+
+    // At +90ms after the second utterance (170ms total since first, so it would have expired if voice didn't extend it), verify still active!
+    await new Promise(r => setTimeout(r, 90));
+    const midCheck = await cdp.send('Runtime.evaluate', {
+      expression: `Boolean(window.__activeWakeSentinel && !window.__activeWakeSentinel.released)`,
+      returnByValue: true
+    });
+    assert.equal(midCheck.result.value, true, 'Spoken activity must extend the wake lock timer');
+
+    // Wait another 110ms with no speech/touch so the 160ms idle timer expires
+    await new Promise(r => setTimeout(r, 110));
+    const expiredCheck = await cdp.send('Runtime.evaluate', {
+      expression: `({
+        sentinelActive: Boolean(window.__activeWakeSentinel && !window.__activeWakeSentinel.released),
+        events: [...window.__wakeLockEvents]
+      })`,
+      returnByValue: true
+    });
+    assert.equal(expiredCheck.result.value.sentinelActive, false, 'Wake Lock must auto-release after idle timeout so screen is not kept on indefinitely');
+    assert.ok(expiredCheck.result.value.events.includes('release'), 'Wake Lock release must be recorded');
+
+    // Speak again and verify the wake lock automatically re-acquires!
+    await cdp.send('Runtime.evaluate', {
+      expression: `(() => {
+        window.__WAKE_LOCK_IDLE_TIMEOUT_MS = 180000;
+        window.__recInstances[window.__recInstances.length - 1].simulateSpeech('hello', false);
+      })()`
+    });
+    await new Promise(r => setTimeout(r, 30));
+    const reacquiredCheck = await cdp.send('Runtime.evaluate', {
+      expression: `Boolean(window.__activeWakeSentinel && !window.__activeWakeSentinel.released)`,
+      returnByValue: true
+    });
+    assert.equal(reacquiredCheck.result.value, true, 'Speaking again after idle timeout must re-acquire Screen Wake Lock');
   });
 });
